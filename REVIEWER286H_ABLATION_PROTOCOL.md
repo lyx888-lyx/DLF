@@ -91,11 +91,10 @@ five-seed outputs. It is not retrained in this workflow.
 - Uniform KD training follows the existing Stage 2 protocol: train/validation
   only; test evaluation is performed once after training on the validation-best
   checkpoint.
-- The condition-wise reliability script preserves the established Reliability
-  benchmark protocol: test metrics are evaluated each epoch as diagnostics,
-  but scheduler updates, early stopping, and checkpoint selection use
-  validation J only. The validation-best checkpoint is reloaded and its test
-  metrics are recomputed. Test metrics never select a checkpoint.
+- Condition-wise reliability training uses train/validation only. The test
+  loader is constructed after training, and the test split is evaluated once
+  using the validation-best checkpoint. Test data do not participate in
+  training, scheduler updates, early stopping, or checkpoint selection.
 - Seed 1114 is reused only for Uniform KD; all five condition-wise reliability
   seeds are newly trained.
 - The runner validates Gate 3 checkpoint SHA-256 values against the existing

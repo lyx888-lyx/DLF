@@ -435,7 +435,7 @@ def aggregate():
         "methods": list(methods),
         "primary_checkpoint_selection": "validation J only",
         "uniform_kd_test_evaluation": "once after training",
-        "conditionwise_teacher_reliability_kd_test_evaluation": "per epoch diagnostics plus final validation-best checkpoint evaluation; test metrics do not select checkpoints",
+        "conditionwise_teacher_reliability_kd_test_evaluation": "once after training on the validation-best checkpoint",
         "std_definition": "sample standard deviation, ddof=1",
     }
     (out / "ablation_provenance.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
