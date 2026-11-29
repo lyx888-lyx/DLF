@@ -20,6 +20,7 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parent
 SEEDS = (1111, 1112, 1113, 1114, 1115)
 NEW_SEEDS = (1111, 1112, 1113, 1115)
+RELIABILITY_SEEDS = SEEDS
 MODES = ("LAV", "LA", "LV", "L")
 METRICS = ("acc_7", "acc_5", "acc_2", "F1_score", "Corr", "MAE")
 LOWER_IS_BETTER = {"MAE"}
@@ -86,7 +87,7 @@ def output_checkpoint(method, seed, smoke=False):
     if method == "uniform":
         path = Path("pt/missing_baseline/fixed_kd/DLF_mosi_seed{}_best.pth".format(seed))
     elif method == "reliability":
-        path = Path("pt/missing_baseline/reliability_kd_v1/DLF_mosi_seed{}_best.pth".format(seed))
+        path = Path("pt/reviewer286h_ablation_v1/conditionwise_reliability/DLF_mosi_seed{}_best.pth".format(seed))
     else:
         raise ValueError(method)
     if smoke:
@@ -94,10 +95,18 @@ def output_checkpoint(method, seed, smoke=False):
     return path
 
 
+def method_directory(method):
+    return "uniform_kd" if method == "uniform" else "teacher_reliability_conditionwise"
+
+
+def method_seeds(method):
+    return NEW_SEEDS if method == "uniform" else RELIABILITY_SEEDS
+
+
 def train_result_file(method, seed, smoke=False):
     if smoke:
-        return RESULT_ROOT / "smoke" / method / "seed{}".format(seed) / "smoke" / "mosi_per_seed.csv"
-    return RESULT_ROOT / method / "seed{}".format(seed) / "train" / "mosi_per_seed.csv"
+        return RESULT_ROOT / "smoke" / method_directory(method) / "seed{}".format(seed) / "smoke" / "mosi_per_seed.csv"
+    return RESULT_ROOT / method_directory(method) / "seed{}".format(seed) / "train" / "mosi_per_seed.csv"
 
 
 def verify_training_row(method, seed, path, manifest):
@@ -116,22 +125,15 @@ def verify_training_row(method, seed, path, manifest):
 
 
 def verify_locked_seed1114(manifest):
+    # Reuse only the existing Uniform-KD seed1114 run. The historical raw
+    # Reliability-KD seed1114 is not the condition-wise calibrated method.
     uniform = read_seed_row(OLD_UNIFORM, 1114)
     uniform_checkpoint = absolute(uniform["Checkpoint"])
     expected_uniform = absolute(output_checkpoint("uniform", 1114))
     if uniform_checkpoint.resolve() != expected_uniform.resolve() or not uniform_checkpoint.is_file():
         raise FileNotFoundError("Locked Uniform-KD seed1114 checkpoint/result is unavailable or mismatched.")
-
-    reliability = read_seed_row(OLD_RELIABILITY, 1114)
-    reliability_checkpoint = absolute(reliability["Checkpoint"])
-    expected_reliability = absolute(output_checkpoint("reliability", 1114))
-    if reliability_checkpoint.resolve() != expected_reliability.resolve() or not reliability_checkpoint.is_file():
-        raise FileNotFoundError("Locked Reliability-KD seed1114 checkpoint/result is unavailable or mismatched.")
     expected_sha = str(manifest.loc[1114, "Gate3SHA256"])
-    if str(reliability["TeacherCheckpointSHA256"]) != expected_sha:
-        raise ValueError("Locked Reliability-KD seed1114 teacher SHA does not match Gate3 manifest.")
-    if str(reliability["StudentInitCheckpointSHA256"]) != expected_sha:
-        raise ValueError("Locked Reliability-KD seed1114 student-init SHA does not match Gate3 manifest.")
+    return expected_sha
 
 
 def method_complete(method, seed, manifest):
@@ -158,12 +160,12 @@ def preflight(method):
     verify_locked_seed1114(manifest)
     methods = ("uniform", "reliability") if method == "all" else (method,)
     for name in methods:
-        for seed in NEW_SEEDS:
+        for seed in method_seeds(name):
             if method_complete(name, seed, manifest):
                 print("[COMPLETE] {} seed{}".format(name, seed))
             else:
                 print("[READY] {} seed{}".format(name, seed))
-    print("Preflight passed. Seeds 1111, 1112, 1113, 1115 will be trained as needed; seed1114 is reused.")
+    print("Preflight passed. Uniform KD trains 1111/1112/1113/1115 and reuses 1114; condition-wise reliability trains all five seeds.")
     return manifest
 
 
@@ -180,18 +182,18 @@ def train_one(method, seed, gpu_ids, num_workers, smoke=False, max_epochs=None):
         return
 
     if smoke:
-        result_dir = RESULT_ROOT / "smoke" / method / "seed{}".format(seed)
+        result_dir = RESULT_ROOT / "smoke" / method_directory(method) / "seed{}".format(seed)
         checkpoint = absolute(output_checkpoint(method, seed, smoke=True))
         if checkpoint.exists() or (result_dir / "smoke/mosi_per_seed.csv").exists():
             raise RuntimeError("Smoke artifacts already exist for {} seed{}; refusing to overwrite.".format(method, seed))
     else:
-        result_dir = RESULT_ROOT / method / "seed{}".format(seed) / "train"
+        result_dir = RESULT_ROOT / method_directory(method) / "seed{}".format(seed) / "train"
         checkpoint = absolute(output_checkpoint(method, seed))
         if checkpoint.exists():
             raise RuntimeError("Refusing to overwrite existing checkpoint: {}".format(checkpoint))
 
-    log_dir = Path("log/reviewer286h_ablation_v1") / ("smoke" if smoke else method) / "seed{}".format(seed)
-    script = "train_fixed_kd.py" if method == "uniform" else "train_reliability_kd.py"
+    log_dir = Path("log/reviewer286h_ablation_v1") / ("smoke" if smoke else method_directory(method)) / "seed{}".format(seed)
+    script = "train_fixed_kd.py" if method == "uniform" else "train_conditionwise_reliability_kd.py"
     command = [
         sys.executable, script,
         "--dataset", "mosi",
@@ -224,7 +226,7 @@ def train_all(method, gpu_ids, num_workers, max_epochs=None):
     preflight(method)
     methods = ("uniform", "reliability") if method == "all" else (method,)
     for name in methods:
-        for seed in NEW_SEEDS:
+        for seed in method_seeds(name):
             train_one(name, seed, gpu_ids, num_workers, smoke=False, max_epochs=max_epochs)
 
 
@@ -283,14 +285,13 @@ def load_uniform_rows():
 
 def load_reliability_rows():
     rows = []
-    for seed in NEW_SEEDS:
-        path = RESULT_ROOT / "reliability" / "seed{}".format(seed) / "train/mosi_per_seed.csv"
+    for seed in RELIABILITY_SEEDS:
+        path = RESULT_ROOT / "teacher_reliability_conditionwise" / "seed{}".format(seed) / "train/mosi_per_seed.csv"
         rows.append(read_seed_row(path, seed))
-    rows.append(read_seed_row(OLD_RELIABILITY, 1114))
     frame = pd.DataFrame(rows)
     frame["Seed"] = frame["Seed"].astype(int)
     if frame["Seed"].duplicated().any() or tuple(sorted(frame["Seed"])) != SEEDS:
-        raise ValueError("Teacher-Reliability-KD results must contain seeds 1111-1115 exactly once.")
+        raise ValueError("Condition-wise Teacher-Reliability-KD results must contain seeds 1111-1115 exactly once.")
     return frame.set_index("Seed")
 
 
@@ -301,7 +302,7 @@ def value_from_row(method, row, mode, metric):
         return float(row["CFCompat_{}_test_{}".format(mode, metric)])
     if method == "Uniform KD":
         return float(row["{}_{}".format(mode, metric)])
-    if method == "Teacher Reliability KD":
+    if method == "Condition-wise Teacher Reliability KD":
         return float(row["{}_test_{}".format(mode, metric)])
     raise ValueError(method)
 
@@ -317,7 +318,7 @@ def aggregate():
     uniform = load_uniform_rows()
     reliability = load_reliability_rows()
 
-    methods = ("DLF-ModDrop", "Uniform KD", "Teacher Reliability KD", "SCAD")
+    methods = ("DLF-ModDrop", "Uniform KD", "Condition-wise Teacher Reliability KD", "SCAD")
     rows = []
     for seed in SEEDS:
         for method in methods:
@@ -353,7 +354,7 @@ def aggregate():
         ttest_rel = wilcoxon = None
 
     comparisons = []
-    for method in ("Uniform KD", "Teacher Reliability KD", "SCAD"):
+    for method in ("Uniform KD", "Condition-wise Teacher Reliability KD", "SCAD"):
         for mode in MODES:
             for metric in METRICS:
                 local = long.loc[
@@ -390,7 +391,7 @@ def aggregate():
         "# Reviewer 286h: five-seed paired ablation results",
         "",
         "All entries are mean ± sample standard deviation (n=5). Accuracies and F1 are shown in percent.",
-        "Seed 1114 is reused from the locked existing run; seeds 1111, 1112, 1113, and 1115 are new runs.",
+        "Uniform KD reuses locked seed 1114 and newly trains 1111, 1112, 1113, and 1115. Condition-wise Teacher Reliability KD newly trains all five seeds.",
         "",
         "| Method | Mode | Acc-7 (%) | Acc-5 (%) | Acc-2 (%) | F1 (%) | Corr | MAE |",
         "|---|---|---:|---:|---:|---:|---:|---:|",
@@ -427,12 +428,14 @@ def aggregate():
     provenance = {
         "base_commit": "276fc26e6e7d1998f7dd746edfca1efbbb691e55",
         "seeds": list(SEEDS),
-        "newly_trained_seeds": list(NEW_SEEDS),
-        "reused_seed": 1114,
+        "uniform_kd_newly_trained_seeds": list(NEW_SEEDS),
+        "uniform_kd_reused_seed": 1114,
+        "conditionwise_reliability_newly_trained_seeds": list(RELIABILITY_SEEDS),
+        "conditionwise_reliability_reused_seed": None,
         "methods": list(methods),
         "primary_checkpoint_selection": "validation J only",
         "uniform_kd_test_evaluation": "once after training",
-        "teacher_reliability_kd_test_evaluation": "per epoch diagnostics plus final validation-best checkpoint evaluation; test metrics do not select checkpoints",
+        "conditionwise_teacher_reliability_kd_test_evaluation": "per epoch diagnostics plus final validation-best checkpoint evaluation; test metrics do not select checkpoints",
         "std_definition": "sample standard deviation, ddof=1",
     }
     (out / "ablation_provenance.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")

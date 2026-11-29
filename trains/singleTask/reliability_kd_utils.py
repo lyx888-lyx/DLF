@@ -101,3 +101,94 @@ def reliability_quartile_rows(records, seed, epoch):
             "mean_student_missing_abs_label_error": float(local.student_missing_abs_label_error.mean()),
         })
     return rows
+
+
+def build_conditionwise_reliability_cache(teacher, train_loader, device):
+    """Build train-only, per-condition rank-calibrated teacher-reliability weights."""
+    from .missing_utils import MISSING_MODES
+
+    records = []
+    teacher.eval()
+    for batch in train_loader:
+        text = batch["text"].to(device)
+        audio = batch["audio"].to(device)
+        vision = batch["vision"].to(device)
+        labels = batch["labels"]["M"].to(device).view(-1)
+        indices = batch["index"].view(-1).detach().cpu().numpy().astype(int)
+        prediction = teacher_lav_prediction(teacher, text, audio, vision).view(-1)
+        errors = torch.abs(prediction - labels).detach().cpu().numpy()
+        for index, error, pred, label in zip(
+            indices, errors,
+            prediction.detach().cpu().numpy(),
+            labels.detach().cpu().numpy(),
+        ):
+            records.append({
+                "sample_index": int(index),
+                "teacher_prediction": float(pred),
+                "label": float(label),
+                "teacher_error": float(error),
+                "raw_reliability": float(np.exp(-float(error))),
+            })
+
+    frame = pd.DataFrame(records)
+    if frame.empty or frame["sample_index"].duplicated().any():
+        raise ValueError("Condition-wise reliability cache must contain unique train samples.")
+    frame = frame.sort_values("sample_index", kind="mergesort").reset_index(drop=True)
+    n = len(frame)
+    if not np.isfinite(frame[["teacher_error", "raw_reliability"]].to_numpy()).all():
+        raise FloatingPointError("Non-finite teacher reliability score in train cache.")
+
+    cache = {}
+    for mode in MISSING_MODES:
+        # Lower teacher error means higher reliability; reverse the ascending
+        # average rank, matching SCAD's high-is-good compatibility orientation.
+        rank = frame["teacher_error"].rank(method="average", ascending=True)
+        weight = 1.0 - (rank.to_numpy(dtype=float) - 0.5) / float(n)
+        if not np.isfinite(weight).all() or np.any(weight <= 0.0) or np.any(weight >= 1.0):
+            raise FloatingPointError("Condition-wise reliability weights must lie in (0,1).")
+        frame["rank_{}".format(mode)] = rank.to_numpy(dtype=float)
+        frame["reliability_weight_{}".format(mode)] = weight
+        cache[mode] = {
+            int(index): float(value)
+            for index, value in zip(frame["sample_index"], weight)
+        }
+
+    reference = frame["reliability_weight_{}".format(MISSING_MODES[0])].to_numpy()
+    for mode in MISSING_MODES[1:]:
+        if not np.allclose(
+            reference,
+            frame["reliability_weight_{}".format(mode)].to_numpy(),
+            rtol=0.0,
+            atol=0.0,
+        ):
+            raise RuntimeError("Mode-independent full-view teacher reliability should yield identical rank maps.")
+    return cache, frame
+
+
+def lookup_conditionwise_reliability_weights(sample_indices, modality_mask, cache, device, dtype):
+    """Look up each sample's calibrated reliability weight for its sampled mode."""
+    mode_by_mask = {
+        (1, 1, 0): "LA",
+        (1, 0, 1): "LV",
+        (1, 0, 0): "L",
+    }
+    indices = torch.as_tensor(sample_indices).view(-1).detach().cpu().tolist()
+    masks = modality_mask.detach().cpu()
+    if len(indices) != int(masks.size(0)):
+        raise ValueError("Sample-index and modality-mask batch sizes differ.")
+    values = []
+    for index, mask in zip(indices, masks):
+        key = tuple(int(value.item()) for value in mask)
+        if key not in mode_by_mask:
+            raise ValueError("Unsupported missing-modality mask: {}".format(key))
+        mode = mode_by_mask[key]
+        try:
+            values.append(cache[mode][int(index)])
+        except KeyError as exc:
+            raise KeyError(
+                "Training sample {} is absent from the {} reliability cache.".format(index, mode)
+            ) from exc
+    result = torch.tensor(values, device=device, dtype=dtype)
+    if not torch.isfinite(result).all() or torch.any(result <= 0) or torch.any(result >= 1):
+        raise FloatingPointError("Invalid condition-wise reliability weights.")
+    return result

@@ -2,35 +2,31 @@
 
 ## Purpose
 
-This workflow completes the missing five-seed replications for two ablation
-baselines requested in Reviewer 286h:
-
+This workflow completes the matched ablations requested in Reviewer 286h:
 1. Uniform prediction-level KD.
-2. Teacher-Reliability-weighted prediction-level KD.
+2. Condition-wise rank-calibrated Teacher Reliability KD.
 
-It reuses the existing five-seed DLF-ModDrop and SCAD/CFCompatKD results and
-reuses the already completed seed 1114 results for the two ablation baselines.
-It must not retrain or overwrite those existing results.
+The existing five-seed DLF-ModDrop and SCAD/CFCompatKD results are reused.
+Uniform KD reuses its existing seed 1114 result and newly trains seeds 1111,
+1112, 1113, and 1115. The existing raw Teacher-Reliability seed 1114 is NOT
+reused for the calibrated baseline because it did not use condition-wise
+rank calibration.
 
-## Seed plan
+## Seed plan and workload
 
-The paired seed set is exactly 1111, 1112, 1113, 1114, and 1115.
+The common seed set is 1111, 1112, 1113, 1114, and 1115.
 
-- Seed 1114 is reused from the existing locked Uniform-KD and Reliability-KD
-  runs. The runner verifies that both checkpoints exist and that the
-  Reliability-KD teacher/student initialization SHA-256 matches the Gate 3
-  manifest.
-- Seeds 1111, 1112, 1113, and 1115 are newly trained for each ablation method.
-- DLF-ModDrop and SCAD/CFCompatKD are reused from the existing five-seed paired
-  benchmark. They are never retrained by this workflow.
+- Uniform KD: four new runs (1111, 1112, 1113, 1115) plus the locked existing
+  seed 1114 result.
+- Condition-wise Teacher Reliability KD: five new runs (1111-1115).
+- DLF-ModDrop and SCAD/CFCompatKD: reuse the existing five-seed paired results.
 
-Thus, the formal workload is eight additional training runs: four Uniform-KD
-runs plus four Teacher-Reliability-KD runs.
+The total additional workload is nine training runs: four Uniform-KD runs and
+five condition-wise Teacher-Reliability-KD runs.
 
 ## Matched conditions
 
 For each seed and each method:
-
 - Use the same MOSI train/validation/test split.
 - Initialize the frozen plain-DLF teacher from that seed's Gate 3
   validation-best checkpoint.
@@ -48,8 +44,8 @@ For each seed and each method:
 - Select the main checkpoint using validation J only. Never select a checkpoint
   using test metrics.
 
-The only intended method difference is the sample weighting applied to the
-prediction-level SmoothL1 KD term.
+The only intended method difference is the weighting of the prediction-level
+SmoothL1 KD term.
 
 ### Uniform KD
 
@@ -57,18 +53,37 @@ prediction-level SmoothL1 KD term.
 
 Every training example has equal weight.
 
-### Teacher Reliability KD
+### Condition-wise rank-calibrated Teacher Reliability KD
+
+The raw teacher-reliability score is the original paper's score:
 
     r_i = exp(-abs(t_i^LAV - y_i))
-    L_KD = sum_i r_i * SmoothL1(s_i^m, t_i^LAV) / (sum_i r_i + 1e-8)
 
-Reliability is computed from the frozen teacher's full-view prediction and the
-ground-truth label for training samples. It is not multiplied by Compatibility.
-The full-view task loss and missing-view task loss remain unweighted.
+For each target condition m in {LA, LV, L}, we separately rank the training
+samples by the absolute full-view teacher error e_i=abs(t_i^LAV-y_i), using
+average ranks for ties, and map the rank to a high-is-good weight:
+
+    R_i^(m) = 1 - (rank_m(e_i)-0.5)/N
+
+The resulting weights are used only for samples assigned to the corresponding
+missing condition. The score is based on the full-view frozen teacher and
+training labels only; no validation or test labels are used.
+
+Because the teacher always receives complete LAV input, e_i is intrinsically
+independent of the student's target missing condition. Therefore the three
+separately computed rank maps are mathematically identical for a fixed
+training set. The implementation retains separate LA/LV/L cache columns and
+per-sample mode lookup to apply the same condition-wise calibration procedure
+without pretending that the underlying full-view reliability score is
+condition-dependent.
+
+The original uncalibrated Reliability-KD seed1114 run is preserved as a
+historical artifact but is excluded from the matched five-seed condition-wise
+reliability comparison.
 
 ### SCAD / CFCompatKD
 
-SCAD uses the already frozen train-only Compatibility cache and its existing
+SCAD uses the existing train-only Compatibility cache and its existing
 five-seed outputs. It is not retrained in this workflow.
 
 ## Test-set handling and provenance
@@ -76,24 +91,23 @@ five-seed outputs. It is not retrained in this workflow.
 - Uniform KD training follows the existing Stage 2 protocol: train/validation
   only; test evaluation is performed once after training on the validation-best
   checkpoint.
-- The existing Reliability-KD benchmark script evaluates test metrics each
-  epoch as diagnostics, but scheduler updates, early stopping, and checkpoint
-  selection use validation J only. After training, the validation-best
-  checkpoint is reloaded and its test metrics are recomputed. This workflow
-  preserves that established script/protocol for comparability with the
-  already completed seed 1114 run. Test metrics never select a checkpoint.
-- Seed 1114 is explicitly marked as reused, not newly trained.
+- The condition-wise reliability script preserves the established Reliability
+  benchmark protocol: test metrics are evaluated each epoch as diagnostics,
+  but scheduler updates, early stopping, and checkpoint selection use
+  validation J only. The validation-best checkpoint is reloaded and its test
+  metrics are recomputed. Test metrics never select a checkpoint.
+- Seed 1114 is reused only for Uniform KD; all five condition-wise reliability
+  seeds are newly trained.
 - The runner validates Gate 3 checkpoint SHA-256 values against the existing
   five-seed checkpoint manifest.
-- New result directories are isolated under result/reviewer286h_ablation_v1/;
-  logs are isolated under log/reviewer286h_ablation_v1/.
+- New outputs are isolated under result/reviewer286h_ablation_v1/ and
+  log/reviewer286h_ablation_v1/.
 - The runner refuses to overwrite an existing checkpoint or partial run.
   Completed runs are skipped on resume; partial artifacts cause a hard stop.
 
 ## Commands
 
-Run from the repository root, after checking that the expected Gate 3
-checkpoints and existing seed-1114 artifacts are present.
+Run from the repository root:
 
     python run_reviewer286h_ablation.py --action preflight --method all --gpu-ids 2
     python run_reviewer286h_ablation.py --action smoke --gpu-ids 2
@@ -101,23 +115,21 @@ checkpoints and existing seed-1114 artifacts are present.
     python run_reviewer286h_ablation.py --action evaluate --gpu-ids 2
     python run_reviewer286h_ablation.py --action aggregate
 
-If the server uses a different GPU, replace 2 with the desired visible GPU ID.
-The runner trains sequentially, one process at a time. Do not launch the same
-action in parallel.
+Replace GPU ID 2 if a different visible GPU should be used. Training is
+sequential, one process at a time. Do not launch the same action in parallel.
 
 ## Outputs
 
 The aggregation action writes:
-
 - ablation_per_seed_long.csv
 - ablation_mean_std.csv (sample SD, ddof=1)
 - ablation_paired_comparisons.csv
 - ablation_summary.md
 - ablation_provenance.json
 
-The long table contains the four methods, five seeds, four input conditions
+The long table contains four methods, five seeds, four input conditions
 (LAV, LA, LV, L), and six metrics (Acc-7, Acc-5, Acc-2, F1, Corr, MAE).
 
-Do not copy any results into the paper until the generated files and checkpoint
+Do not copy results into the paper until the generated files and checkpoint
 provenance have been reviewed. Report all metrics, including those that do not
 favor SCAD; do not select seeds or metrics after observing results.
